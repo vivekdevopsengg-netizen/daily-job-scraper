@@ -1,0 +1,29 @@
+name: Cancel stuck queued runs
+
+# Manual only. Force-cancels runs of "Daily Job Search Alert" that have been
+# stuck in "Queued" for more than 30 minutes (normal Cancel doesn't work on those).
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+jobs:
+  cancel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Force-cancel stuck queued runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          CUTOFF=$(date -u -d '-30 min' +%Y-%m-%dT%H:%M:%SZ)
+          IDS=$(gh run list -R "$REPO" --workflow "Daily Job Search Alert" --status queued \
+                  --limit 100 --json databaseId,createdAt \
+                  --jq ".[] | select(.createdAt < \"$CUTOFF\") | .databaseId")
+          if [ -z "$IDS" ]; then echo "No stuck queued runs."; exit 0; fi
+          for ID in $IDS; do
+            echo "Force-cancelling run $ID"
+            gh api -X POST "repos/$REPO/actions/runs/$ID/force-cancel" && echo "  done" || echo "  failed"
+          done
