@@ -1,4 +1,7 @@
-# updated on 12/14/2026
+# updated on 12/14/2026 (v2)
+#  - Searches LinkedIn, Indeed, Glassdoor, ZipRecruiter and Google Jobs
+#  - Performance searches run FIRST (before LinkedIn starts rate-limiting) and that table has no row cap
+#  - LinkedIn 429 "blocked" responses are retried with a back-off
 #  - Added role categories: AI Engineer, Frontier Engineer, Performance / Inference Engineer
 #  - One email, one table per role category (Remote/Onsite shown as a column)
 #  - Exits non-zero if the email can't be sent, so GitHub notifies you instead of failing silently
@@ -7,6 +10,7 @@ import os
 import re
 import smtplib
 import sys
+import time
 import logging
 from email.message import EmailMessage
 from datetime import datetime, timezone
@@ -22,11 +26,17 @@ logging.basicConfig(
 
 # ---------------- CONFIG ----------------
 
-SITES = ["linkedin", "indeed", "google"]
+SITES = ["linkedin", "indeed", "glassdoor", "zip_recruiter", "google"]
 LOCATION = "United States"
 REMOTE_ONLY = False
 HOURS_OLD = 48
-MAX_ROWS_PER_TABLE = 50    # 4 tables x 50 rows keeps the email under Gmail's ~102KB clipping limit
+# Row cap per table (None = no cap). Performance is uncapped; the others are capped so the
+# email stays readable. Gmail may still show "[Message clipped] View entire message" on big days.
+MAX_ROWS = {"performance": None, "inference": 75, "ai": 75, "frontier": 75}
+
+# LinkedIn rate-limits anonymous searches from cloud IPs (HTTP 429). Back off and retry.
+LINKEDIN_RETRY_WAITS = [60, 120]   # seconds
+LINKEDIN_GAP_SECONDS = 8           # pause between LinkedIn searches
 
 # Order matters: a job goes into the FIRST category whose title pattern matches.
 # Specific categories first, broad "Performance Engineering" last.
@@ -42,7 +52,7 @@ CATEGORIES = [
             "GPU Performance Engineer",
             "Inference Optimization Engineer",
         ],
-        "results_wanted": 75,
+        "results_wanted": 50,
         "include": [
             r"\binference\b",
             r"\b(ml|ai|gpu|llm|model|cuda|kernel|accelerator|hpc)\b.*\bperformance\b",
@@ -57,14 +67,13 @@ CATEGORIES = [
             "Frontier Engineer",
             "Frontier AI Engineer",
             "Frontier Agents Engineer",
-            "Forward Deployed Engineer",
         ],
-        "results_wanted": 75,
+        "results_wanted": 50,
         "include": [
             r"\bfrontier\b.*\b(engineer|developer|architect)\b",
-            r"\bforward[\s-]*deployed\b",
         ],
-        "exclude": [],
+        # Forward Deployed Engineer is a different (customer-facing) role — keep it out
+        "exclude": [r"\bforward[\s-]*deployed\b"],
     },
     {
         "key": "ai",
@@ -76,7 +85,7 @@ CATEGORIES = [
             "Applied AI Engineer",
             "AI/ML Engineer",
         ],
-        "results_wanted": 75,
+        "results_wanted": 50,
         "include": [
             r"\b(ai|genai|gen ai|generative ai|llm|agentic|applied ai)\b.*\b(engineer|developer|architect)\b",
             r"\b(engineer|developer|architect)\b.*\b(ai|genai|generative ai|llm|agentic)\b",
@@ -84,7 +93,8 @@ CATEGORIES = [
             r"\bml engineer\b",
         ],
         # Filters out the flood of "AI Trainer / data annotation" gigs
-        "exclude": [r"\btrainer\b", r"annotat", r"\btutor\b", r"\brater\b", r"data label"],
+        "exclude": [r"\btrainer\b", r"annotat", r"\btutor\b", r"\brater\b", r"data label",
+                    r"\bforward[\s-]*deployed\b"],
     },
     {
         "key": "performance",
@@ -113,6 +123,11 @@ CATEGORIES = [
     },
 ]
 
+# Searches run in this order (performance first, so it gets LinkedIn before any rate-limit).
+# Emails also show tables in this order.
+DISPLAY_ORDER = ["performance", "inference", "ai", "frontier"]
+CAT_BY_KEY = {c["key"]: c for c in CATEGORIES}
+
 # Email Secrets
 RECIPIENT = os.getenv("RECIPIENT_EMAIL")
 SENDER = os.getenv("SENDER_EMAIL")
@@ -134,27 +149,48 @@ def compute_posted_ago(dt):
     return f"{hours // 24} days ago"
 
 
+def _scrape_once(site, term, results_wanted):
+    df = scrape_jobs(
+        site_name=[site],
+        search_term=term,
+        google_search_term=f"{term} jobs near {LOCATION} since yesterday",
+        location=LOCATION,
+        results_wanted=results_wanted,
+        hours_old=HOURS_OLD,
+    )
+    errors = (getattr(df, "attrs", {}) or {}).get("errors") if df is not None else None
+    return (df if df is not None else pd.DataFrame()), errors
+
+
 def safe_scrape(site, term, results_wanted):
     """Scrape a single site/term. Failure here NEVER crashes the job."""
+    frames = []
     try:
         logging.info(f"Scraping {site} for '{term}'")
-        df = scrape_jobs(
-            site_name=[site],
-            search_term=term,
-            location=LOCATION,
-            results_wanted=results_wanted,
-            hours_old=HOURS_OLD,
-        )
-        errors = getattr(df, "attrs", {}).get("errors") if df is not None else None
+        df, errors = _scrape_once(site, term, results_wanted)
+        frames.append(df)
+        # LinkedIn 429 = temporarily blocked. Keep partial results, wait, try again.
+        if site == "linkedin":
+            for wait in LINKEDIN_RETRY_WAITS:
+                if not (errors and "429" in str(errors)):
+                    break
+                logging.warning(f"LinkedIn blocked (429) on '{term}' after {len(df)} jobs; retrying in {wait}s")
+                time.sleep(wait)
+                df, errors = _scrape_once(site, term, results_wanted)
+                frames.append(df)
+            time.sleep(LINKEDIN_GAP_SECONDS)
         if errors:
             logging.warning(f"{site} reported errors for '{term}': {errors}")
-        if df is None or df.empty:
-            logging.warning(f"No results from {site} for '{term}'")
-            return pd.DataFrame()
-        return df
     except Exception as e:
         logging.error(f"{site.upper()} failed for '{term}': {e}")
+
+    frames = [f for f in frames if f is not None and not f.empty]
+    if not frames:
+        logging.warning(f"No results from {site} for '{term}'")
         return pd.DataFrame()
+    out = pd.concat(frames, ignore_index=True)
+    logging.info(f"  -> {site} '{term}': {len(out)} jobs")
+    return out
 
 
 def classify_title(title):
@@ -170,12 +206,14 @@ def classify_title(title):
 def tag_source(url, site):
     if "workdayjobs" in str(url).lower():
         return "Workday"
-    return {"indeed": "Indeed", "linkedin": "LinkedIn"}.get(site, "Google Jobs")
+    return {"indeed": "Indeed", "linkedin": "LinkedIn", "glassdoor": "Glassdoor",
+            "zip_recruiter": "ZipRecruiter"}.get(site, "Google Jobs")
 
 
 def gather_jobs():
     all_results = []
-    for cat in CATEGORIES:
+    for key in DISPLAY_ORDER:
+        cat = CAT_BY_KEY[key]
         for term in cat["search_terms"]:
             for site in SITES:
                 df = safe_scrape(site, term, cat["results_wanted"])
@@ -202,7 +240,8 @@ def gather_jobs():
 
     # -------- Deduplicate (same job found by several search terms / sites) --------
     df["_k"] = (df["title"].astype(str).str.lower().str.strip() + "|" +
-                df["company"].astype(str).str.lower().str.strip())
+                df["company"].astype(str).str.lower().str.strip() + "|" +
+                df["location"].astype(str).str.lower().str.strip())
     df.drop_duplicates(subset=["job_url"], inplace=True)
     df.drop_duplicates(subset=["_k"], inplace=True)
 
@@ -216,6 +255,8 @@ def gather_jobs():
     df.sort_values(by="posted_dt", ascending=False, inplace=True, na_position="last")
     df["posted"] = df["posted_dt"].apply(compute_posted_ago)
     df.reset_index(drop=True, inplace=True)
+    logging.info("Jobs by category: " + str(df["category"].value_counts().to_dict()))
+    logging.info("Jobs by source:   " + str(df["source"].value_counts().to_dict()))
     return df
 
 
@@ -247,12 +288,13 @@ def fmt_salary(r):
     return f"{k(lo if lo is not None else hi)}{suffix}"
 
 
-def build_table(label, data):
+def build_table(label, data, max_rows=None):
     if data.empty:
         return f'<h3 style="margin:18px 0 6px">{label} (0)</h3><p class="m">No jobs found.</p>'
 
     total = len(data)
-    data = data.head(MAX_ROWS_PER_TABLE)
+    if max_rows:
+        data = data.head(max_rows)
     rows = []
     for _, r in data.iterrows():
         url = r.get("job_url")
@@ -266,8 +308,8 @@ def build_table(label, data):
             f"<td>{mode}</td><td>{esc(fmt_salary(r))}</td>"
             f"<td>{esc(r['source'])}</td><td>{links}</td></tr>"
         )
-    more = (f'<p class="m">Showing newest {MAX_ROWS_PER_TABLE} of {total}.</p>'
-            if total > MAX_ROWS_PER_TABLE else "")
+    more = (f'<p class="m">Showing newest {max_rows} of {total}.</p>'
+            if max_rows and total > max_rows else "")
     return (
         f'<h3 style="margin:18px 0 6px">{label} ({total})</h3>'
         "<table>"
@@ -282,11 +324,13 @@ def build_html_email(df):
     if df.empty:
         body = f"<h3>No matching jobs found in the last {HOURS_OLD} hours.</h3>"
     else:
+        cats = [CAT_BY_KEY[k] for k in DISPLAY_ORDER]
         summary = " | ".join(
-            f"{c['label']}: <b>{(df['category'] == c['key']).sum()}</b>" for c in CATEGORIES
+            f"{c['label']}: <b>{(df['category'] == c['key']).sum()}</b>" for c in cats
         )
         tables = "".join(
-            build_table(c["label"], df[df["category"] == c["key"]]) for c in CATEGORIES
+            build_table(c["label"], df[df["category"] == c["key"]], MAX_ROWS.get(c["key"]))
+            for c in cats
         )
         body = (f"<p style='font-size:13px'>{summary}</p>{tables}"
                 f"<p><b>Total jobs:</b> {len(df)}</p>")
@@ -303,7 +347,7 @@ def build_subject(df):
         return "Job Alerts (0)"
     parts = []
     short = {"performance": "Perf", "ai": "AI", "frontier": "Frontier", "inference": "Inference"}
-    for c in CATEGORIES:
+    for c in (CAT_BY_KEY[k] for k in DISPLAY_ORDER):
         parts.append(f"{short[c['key']]} {(df['category'] == c['key']).sum()}")
     return f"Job Alerts ({len(df)}): " + " · ".join(parts)
 
