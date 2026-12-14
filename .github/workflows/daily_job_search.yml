@@ -13,9 +13,10 @@ concurrency:
   group: job-search-alert
   cancel-in-progress: false
 
-# Future-proof for Node 24
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+# Needed by the keep-alive step (re-enables this workflow + heartbeat commit)
+permissions:
+  contents: write
+  actions: write
 
 jobs:
   job-search:
@@ -23,38 +24,26 @@ jobs:
     timeout-minutes: 90
 
     steps:
-      # ---------------------------------------------------------
-      # Checkout (UPDATED VERSION)
-      # ---------------------------------------------------------
       - name: Checkout repo
         uses: actions/checkout@v5
 
-      # ---------------------------------------------------------
-      # Python setup (UPDATED VERSION)
-      # ---------------------------------------------------------
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.10"
+          python-version: "3.12"
+          cache: pip
 
-      # ---------------------------------------------------------
-      # System dependencies
-      # ---------------------------------------------------------
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y chromium-browser
+      # NOTE: removed `apt-get install chromium-browser` — jobspy doesn't use a browser,
+      # and on ubuntu-latest (24.04) that package is a snap stub that can fail the job.
 
-      # ---------------------------------------------------------
-      # Python dependencies
-      # ---------------------------------------------------------
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install python-jobspy pandas
+          pip install -r requirements.txt
 
       # ---------------------------------------------------------
-      # Run scraper with retry logic (ENTERPRISE SAFE)
+      # Run scraper. Script itself never fails on scraping errors;
+      # it only exits non-zero if the EMAIL could not be sent.
       # ---------------------------------------------------------
       - name: Run job scraper with retries
         env:
@@ -64,47 +53,36 @@ jobs:
           SMTP_PORT: ${{ secrets.SMTP_PORT }}
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASS: ${{ secrets.SMTP_PASS }}
-          LINKEDIN_EMAIL: ${{ secrets.LINKEDIN_EMAIL }}
-          LINKEDIN_PASSWORD: ${{ secrets.LINKEDIN_PASSWORD }}
         run: |
-          set +e
-
-          MAX_RETRIES=3
-          ATTEMPT=1
-
-          while [ $ATTEMPT -le $MAX_RETRIES ]; do
-            echo "▶ Attempt $ATTEMPT of $MAX_RETRIES"
-
-            python job_alert_multi.py
-            EXIT_CODE=$?
-
-            if [ $EXIT_CODE -eq 0 ]; then
-              echo "✅ Job completed successfully"
+          for ATTEMPT in 1 2 3; do
+            echo "▶ Attempt $ATTEMPT of 3"
+            if python job_alert_multi.py; then
+              echo "✅ Email sent"
               exit 0
             fi
-
-            if [ $ATTEMPT -lt $MAX_RETRIES ]; then
-              echo "⚠️ Failure (exit $EXIT_CODE). Retrying in 20 mins..."
-              sleep 1200
-            fi
-
-            ATTEMPT=$((ATTEMPT + 1))
+            [ $ATTEMPT -lt 3 ] && { echo "⚠️ Email failed. Retrying in 5 min..."; sleep 300; }
           done
-
-          echo "❌ All retries failed"
-
-          # IMPORTANT: Do NOT block email requirement
-          # Let workflow still succeed so next schedules continue
-          exit 0
+          echo "❌ Email could not be sent after 3 attempts — check SMTP secrets / Gmail app password"
+          exit 1   # fail visibly so GitHub emails you; future schedules still run
 
       # ---------------------------------------------------------
-      # OPTIONAL: Keep repo active (prevents 60-day disable)
+      # Keep-alive: GitHub auto-DISABLES scheduled workflows in public repos
+      # after 60 days with no commits. This is why the emails stopped.
+      # 1) re-enable this workflow via API every run
+      # 2) push an empty heartbeat commit if the last commit is > 45 days old
       # ---------------------------------------------------------
-      # - name: Keep repo alive
-      #   run: |
-      #     git config --global user.name "github-actions"
-      #     git config --global user.email "actions@github.com"
-      #     echo "heartbeat $(date)" >> heartbeat.txt
-      #     git add heartbeat.txt
-      #     git commit -m "auto: keep repo alive" || echo "No changes"
-      #     git push
+      - name: Keep workflow alive
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow enable "${{ github.workflow }}" --repo "${{ github.repository }}" || true
+          LAST=$(git log -1 --format=%ct)
+          AGE_DAYS=$(( ( $(date +%s) - LAST ) / 86400 ))
+          echo "Last commit was $AGE_DAYS days ago"
+          if [ "$AGE_DAYS" -ge 45 ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit --allow-empty -m "chore: keep-alive heartbeat [skip ci]"
+            git push || echo "Heartbeat push failed (non-fatal)"
+          fi
