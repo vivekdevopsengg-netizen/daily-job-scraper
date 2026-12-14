@@ -8,10 +8,9 @@ on:
     - cron: "15 21 * * *"   # 4:15 PM EST
   workflow_dispatch:
 
-# Prevent overlapping runs
-concurrency:
-  group: job-search-alert
-  cancel-in-progress: false
+# NOTE: removed the run-level `concurrency` group. A run that got stuck in GitHub's
+# queue (Dec 14, 2026) held the group lock and blocked every later run. Runs are
+# hours apart, so overlap isn't a concern.
 
 # Needed by the keep-alive step (re-enables this workflow + heartbeat commit)
 permissions:
