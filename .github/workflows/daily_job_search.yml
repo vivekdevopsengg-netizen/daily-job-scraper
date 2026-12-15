@@ -1,11 +1,16 @@
 name: Daily Job Search Alert
 
+# Timing now comes from cron-job.org (job "Daily Job Search Alert (4x/day)"), which starts
+# this workflow at 12:15 AM, 9:15 AM, 1:15 PM and 4:15 PM New York time via the GitHub API.
+# GitHub's own scheduler stopped firing for this account (support ticket filed Dec 15, 2026).
+# If GitHub fixes it and you want to switch back, restore these lines AND pause the
+# cron-job.org job, otherwise you'll get every email twice:
+#   schedule:
+#     - cron: "15 5 * * *"    # 12:15 AM EST
+#     - cron: "15 14 * * *"   # 9:15 AM EST
+#     - cron: "15 18 * * *"   # 1:15 PM EST
+#     - cron: "15 21 * * *"   # 4:15 PM EST
 on:
-  schedule:
-    - cron: "15 5 * * *"    # 12:15 AM EST
-    - cron: "15 14 * * *"   # 9:15 AM EST
-    - cron: "15 18 * * *"   # 1:15 PM EST
-    - cron: "15 21 * * *"   # 4:15 PM EST
   workflow_dispatch:
 
 # NOTE: removed the run-level `concurrency` group. A run that got stuck in GitHub's
