@@ -2,6 +2,7 @@
 #  - Searches LinkedIn, Indeed, Glassdoor, ZipRecruiter and Google Jobs
 #  - Performance searches run FIRST (before LinkedIn starts rate-limiting) and that table has no row cap
 #  - LinkedIn 429 "blocked" responses are retried with a back-off
+#  - Added Forward Deployed Engineer table (separate from Frontier Engineer)
 #  - Added role categories: AI Engineer, Frontier Engineer, Performance / Inference Engineer
 #  - One email, one table per role category (Remote/Onsite shown as a column)
 #  - Exits non-zero if the email can't be sent, so GitHub notifies you instead of failing silently
@@ -32,7 +33,7 @@ REMOTE_ONLY = False
 HOURS_OLD = 48
 # Row cap per table (None = no cap). Performance is uncapped; the others are capped so the
 # email stays readable. Gmail may still show "[Message clipped] View entire message" on big days.
-MAX_ROWS = {"performance": None, "inference": 75, "ai": 75, "frontier": 75}
+MAX_ROWS = {"performance": None, "inference": 75, "ai": 75, "frontier": 75, "fde": 75}
 
 # LinkedIn rate-limits anonymous searches from cloud IPs (HTTP 429). Back off and retry.
 LINKEDIN_RETRY_WAITS = [60, 120]   # seconds
@@ -41,6 +42,21 @@ LINKEDIN_GAP_SECONDS = 8           # pause between LinkedIn searches
 # Order matters: a job goes into the FIRST category whose title pattern matches.
 # Specific categories first, broad "Performance Engineering" last.
 CATEGORIES = [
+    {
+        # First, so "Forward Deployed AI/Inference Engineer" lands here, not in AI/Inference
+        "key": "fde",
+        "label": "\U0001F6E0\uFE0F Forward Deployed Engineer",
+        "search_terms": [
+            "Forward Deployed Engineer",
+            "Forward Deployed Software Engineer",
+            "Forward Deployed AI Engineer",
+        ],
+        "results_wanted": 50,
+        "include": [
+            r"\bforward[\s-]*deployed\b",
+        ],
+        "exclude": [],
+    },
     {
         "key": "inference",
         "label": "⚡ Performance / Inference Engineer",
@@ -125,7 +141,7 @@ CATEGORIES = [
 
 # Searches run in this order (performance first, so it gets LinkedIn before any rate-limit).
 # Emails also show tables in this order.
-DISPLAY_ORDER = ["performance", "inference", "ai", "frontier"]
+DISPLAY_ORDER = ["performance", "inference", "ai", "frontier", "fde"]
 CAT_BY_KEY = {c["key"]: c for c in CATEGORIES}
 
 # Email Secrets
@@ -346,7 +362,8 @@ def build_subject(df):
     if df.empty:
         return "Job Alerts (0)"
     parts = []
-    short = {"performance": "Perf", "ai": "AI", "frontier": "Frontier", "inference": "Inference"}
+    short = {"performance": "Perf", "ai": "AI", "frontier": "Frontier", "inference": "Inference",
+             "fde": "FDE"}
     for c in (CAT_BY_KEY[k] for k in DISPLAY_ORDER):
         parts.append(f"{short[c['key']]} {(df['category'] == c['key']).sum()}")
     return f"Job Alerts ({len(df)}): " + " · ".join(parts)
